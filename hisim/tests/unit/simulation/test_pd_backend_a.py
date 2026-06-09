@@ -78,6 +78,16 @@ class _StubPredictor:
         return (self._decode_us * batch_size + 0.001 * pkv_total) * 1e-6
 
 
+class _BatchAwareStubPredictor(_StubPredictor):
+    """Adds a true prefill batch API so BackendA can avoid max-length-only
+    approximation.
+    """
+
+    def predict_prefill_batch_seconds(self, input_lengths, past_kv_length=0) -> float:
+        # Deliberately depends on the full token distribution, not only max().
+        return sum(int(x) for x in input_lengths) * self._prefill_us * 1e-6
+
+
 class _StubHW:
     def __init__(self, name):
         self.name = name
@@ -90,7 +100,9 @@ def _hw(name):
 def _bundle(prefill_device="fast", decode_device="fast",
             prefill_replicas=2, decode_replicas=2,
             bw_gbps=100.0, latency_us=10.0,
-            decode_queue_mode="single_replica"):
+            decode_queue_mode="single_replica",
+            prefill_batch_size=1,
+            prefill_batch_timeout_ms=0.0):
     cfg = DisaggConfig(
         enabled=True,
         backend="single_process",
@@ -108,12 +120,49 @@ def _bundle(prefill_device="fast", decode_device="fast",
         ),
         kv_transfer=BandwidthTransferConfig(bw_gbps=bw_gbps, latency_us=latency_us),
         decode_queue_mode=decode_queue_mode,
+        prefill_batch_size=prefill_batch_size,
+        prefill_batch_timeout_ms=prefill_batch_timeout_ms,
     )
     return build_disagg(
         model=_model(),
         base_sched_config=_base(),
         disagg_config=cfg,
         predictor_factory=_StubPredictor,
+        hw_factory=_hw,
+    )
+
+
+def _bundle_batchaware_prefill(prefill_device="fast", decode_device="fast",
+                               prefill_replicas=2, decode_replicas=2,
+                               bw_gbps=100.0, latency_us=10.0,
+                               decode_queue_mode="single_replica",
+                               prefill_batch_size=1,
+                               prefill_batch_timeout_ms=0.0):
+    cfg = DisaggConfig(
+        enabled=True,
+        backend="single_process",
+        prefill=RolePredictorConfig(
+            device_name=prefill_device,
+            tp_size=1,
+            replicas=prefill_replicas,
+            max_running_per_replica=8,
+        ),
+        decode=RolePredictorConfig(
+            device_name=decode_device,
+            tp_size=1,
+            replicas=decode_replicas,
+            max_running_per_replica=64,
+        ),
+        kv_transfer=BandwidthTransferConfig(bw_gbps=bw_gbps, latency_us=latency_us),
+        decode_queue_mode=decode_queue_mode,
+        prefill_batch_size=prefill_batch_size,
+        prefill_batch_timeout_ms=prefill_batch_timeout_ms,
+    )
+    return build_disagg(
+        model=_model(),
+        base_sched_config=_base(),
+        disagg_config=cfg,
+        predictor_factory=_BatchAwareStubPredictor,
         hw_factory=_hw,
     )
 
@@ -181,6 +230,94 @@ def test_try_admit_prefill_queues_when_all_replicas_busy():
     _, end_b = be.try_admit_prefill(b, now=0.0)
     # second request had to wait for first to finish
     assert end_b == pytest.approx(end_a + 1e-4)
+
+
+def test_prefill_minibatch_dispatches_when_batch_is_full():
+    be = BackendA(
+        _bundle(
+            prefill_replicas=1,
+            prefill_batch_size=2,
+            prefill_batch_timeout_ms=10.0,
+            prefill_device="fast",
+        )
+    )
+    a = _req("a", input_len=1000)
+    b = _req("b", input_len=1000)
+
+    be.enqueue_prefill(a, now=0.0)
+    launched = be.dispatch_prefill_ready(now=0.0)
+    assert launched == []
+    assert be.prefill_pending_count() == 1
+    assert a.phase == RequestPhase.WAITING_PREFILL
+
+    be.enqueue_prefill(b, now=0.0)
+    launched = be.dispatch_prefill_ready(now=0.0)
+    assert len(launched) == 1
+    batch = launched[0]
+    assert batch.replica_idx == 0
+    assert tuple(r.rid for r in batch.reqs) == ("a", "b")
+    # parallel prefill modeled by longest request in batch: 1000 * 0.1us = 1e-4s
+    assert batch.end_time == pytest.approx(1e-4)
+    assert a.phase == RequestPhase.RUNNING_PREFILL
+    assert b.phase == RequestPhase.RUNNING_PREFILL
+
+
+def test_prefill_minibatch_dispatches_on_timeout_when_not_full():
+    be = BackendA(
+        _bundle(
+            prefill_replicas=1,
+            prefill_batch_size=4,
+            prefill_batch_timeout_ms=1.0,
+            prefill_device="fast",
+        )
+    )
+    a = _req("a", input_len=1000)
+    be.enqueue_prefill(a, now=0.0)
+
+    # timeout not reached yet
+    assert be.dispatch_prefill_ready(now=0.0005) == []
+    assert be.prefill_pending_count() == 1
+
+    # timeout reached, dispatch singleton batch
+    launched = be.dispatch_prefill_ready(now=0.001)
+    assert len(launched) == 1
+    batch = launched[0]
+    assert tuple(r.rid for r in batch.reqs) == ("a",)
+    # start at timeout instant, then run prefill
+    assert batch.start_time == pytest.approx(0.001)
+    assert batch.end_time == pytest.approx(0.0011)
+
+
+def test_prefill_minibatch_uses_batchaware_predictor_when_available():
+    # Both batches share the same max input length (1000), but different token
+    # totals; batch-aware predictor should produce different durations.
+    be_small = BackendA(
+        _bundle_batchaware_prefill(
+            prefill_replicas=1,
+            prefill_batch_size=2,
+            prefill_batch_timeout_ms=0.0,
+            prefill_device="fast",
+        )
+    )
+    be_small.enqueue_prefill(_req("a", input_len=1000), now=0.0)
+    be_small.enqueue_prefill(_req("b", input_len=100), now=0.0)
+    small_batch = be_small.dispatch_prefill_ready(now=0.0)[0]
+
+    be_large = BackendA(
+        _bundle_batchaware_prefill(
+            prefill_replicas=1,
+            prefill_batch_size=2,
+            prefill_batch_timeout_ms=0.0,
+            prefill_device="fast",
+        )
+    )
+    be_large.enqueue_prefill(_req("c", input_len=1000), now=0.0)
+    be_large.enqueue_prefill(_req("d", input_len=1000), now=0.0)
+    large_batch = be_large.dispatch_prefill_ready(now=0.0)[0]
+
+    assert small_batch.end_time == pytest.approx(1100 * 0.1e-6)
+    assert large_batch.end_time == pytest.approx(2000 * 0.1e-6)
+    assert large_batch.end_time > small_batch.end_time
 
 
 def test_heterogeneous_devices_yield_different_prefill_latencies():

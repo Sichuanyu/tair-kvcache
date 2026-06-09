@@ -51,13 +51,27 @@ class _ReplicaPool:
         return min(self.busy_until)
 
 
+@dataclass(frozen=True)
+class PrefillDispatch:
+    replica_idx: int
+    start_time: float
+    end_time: float
+    reqs: Tuple[PDRequestState, ...]
+
+
 class BackendA:
     """Single-process virtual-time backend for PD disaggregation."""
 
     def __init__(self, bundle: DisaggPredictors,
-                 controller: Optional[PDController] = None):
+                 controller: Optional[PDController] = None,
+                 use_batchaware_prefill: bool = True):
         self._bundle = bundle
+        self._use_batchaware_prefill = bool(use_batchaware_prefill)
         self._decode_queue_mode = getattr(bundle, "decode_queue_mode", "single_replica")
+        self._prefill_batch_size = int(getattr(bundle, "prefill_batch_size", 1))
+        self._prefill_batch_timeout_s = float(
+            getattr(bundle, "prefill_batch_timeout_s", 0.0)
+        )
         self._controller = controller or PDController(
             transfer_model=bundle.transfer_model,
             kv_model_cfg=bundle.kv_model_config,
@@ -69,6 +83,7 @@ class BackendA:
             "decode", bundle.decode_replicas
         )
         self._decode_replica_by_rid: dict[str, int] = {}
+        self._prefill_pending: List[Tuple[PDRequestState, float]] = []
 
     # ---- introspection ----
     def controller(self) -> PDController:
@@ -87,6 +102,79 @@ class BackendA:
             return self._decode_pool.earliest_time()
         raise ValueError(f"unknown pool {pool!r}; expected 'prefill' or 'decode'")
 
+    def prefill_pending_count(self) -> int:
+        return len(self._prefill_pending)
+
+    def enqueue_prefill(self, req: PDRequestState, now: float) -> None:
+        self._controller.on_request_arrival(req, now)
+        self._prefill_pending.append((req, now))
+
+    def _is_prefill_batch_ready(self, now: float, force: bool) -> bool:
+        if not self._prefill_pending:
+            return False
+        if force:
+            return True
+        if self._prefill_batch_timeout_s == 0.0:
+            return True
+        if len(self._prefill_pending) >= self._prefill_batch_size:
+            return True
+        oldest_enqueue_time = self._prefill_pending[0][1]
+        return (now - oldest_enqueue_time) >= self._prefill_batch_timeout_s
+
+    def dispatch_prefill_ready(
+        self, now: float, *, force: bool = False, max_batches: Optional[int] = None
+    ) -> List[PrefillDispatch]:
+        """Dispatch ready prefill mini-batches.
+
+        A batch is dispatched when either:
+        - `force` is True,
+        - queue size reaches `prefill_batch_size`, or
+        - oldest pending request waits at least `prefill_batch_timeout_s`.
+
+        The batch latency is predicted from the longest request in the batch,
+        approximating parallel prefill where batch completion is gated by the
+        slowest element.
+        """
+        dispatched: List[PrefillDispatch] = []
+        while self._is_prefill_batch_ready(now, force):
+            if max_batches is not None and len(dispatched) >= max_batches:
+                break
+            batch_n = min(self._prefill_batch_size, len(self._prefill_pending))
+            expected = [self._prefill_pending[i][0] for i in range(batch_n)]
+
+            idx, free_at = self._prefill_pool.earliest_replica()
+            start = max(now, free_at)
+            admitted = self._controller.admit_prefill(capacity=batch_n, now=start)
+            if len(admitted) != batch_n:
+                raise AssertionError("controller admitted unexpected prefill batch size")
+            if any(a is not e for a, e in zip(admitted, expected)):
+                raise AssertionError("controller prefill order diverged from pending queue")
+
+            del self._prefill_pending[:batch_n]
+
+            input_lengths = [int(r.input_length) for r in admitted]
+            predict_prefill_batch = getattr(
+                self._bundle.prefill, "predict_prefill_batch_seconds", None
+            )
+            if self._use_batchaware_prefill and callable(predict_prefill_batch):
+                dur = predict_prefill_batch(input_lengths)
+            else:
+                # Backward-compatible fallback for predictors that only expose
+                # the historical single-request prefill API.
+                max_tokens = max(input_lengths)
+                dur = self._bundle.prefill.predict_prefill_seconds(max_tokens)
+            end = start + dur
+            self._prefill_pool.busy_until[idx] = end
+            dispatched.append(
+                PrefillDispatch(
+                    replica_idx=idx,
+                    start_time=start,
+                    end_time=end,
+                    reqs=tuple(admitted),
+                )
+            )
+        return dispatched
+
     # ---- scheduling primitives ----
     def try_admit_prefill(
         self, req: PDRequestState, now: float
@@ -96,19 +184,14 @@ class BackendA:
         Advances that replica's busy_until clock. Updates req state to
         RUNNING_PREFILL via the controller. Returns (replica_idx, end_time).
         """
-        idx, free_at = self._prefill_pool.earliest_replica()
-        start = max(now, free_at)
-        dur = self._bundle.prefill.predict_prefill_seconds(req.input_length)
-        end = start + dur
-        self._prefill_pool.busy_until[idx] = end
-        # Drive the controller's state machine.
-        self._controller.on_request_arrival(req, now)
-        admitted = self._controller.admit_prefill(capacity=1, now=start)
-        # admit_prefill takes from its own queue; we just appended `req` so it
-        # is guaranteed to be the one admitted.
-        if not admitted or admitted[0] is not req:
-            raise AssertionError("controller did not admit just-enqueued request")
-        return idx, end
+        self.enqueue_prefill(req, now)
+        batches = self.dispatch_prefill_ready(now, force=True, max_batches=1)
+        if not batches:
+            raise AssertionError("forced prefill dispatch returned no batch")
+        batch = batches[0]
+        if req not in batch.reqs:
+            raise AssertionError("forced prefill dispatch did not include request")
+        return batch.replica_idx, batch.end_time
 
     def compute_kv_ready_time(self, req: PDRequestState, now: float) -> float:
         return self._controller.compute_kv_ready_time(req, now)

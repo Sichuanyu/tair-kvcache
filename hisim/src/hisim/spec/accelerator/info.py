@@ -22,3 +22,24 @@ class NVIDIA:
         },
         save_to_registry=True,
     )
+
+    NVIDIA_H100_SXM = AcceleratorInfo.from_dict(
+        config={
+            "name": "h100_sxm",
+            "device_alias": ["H100", "H100_SXM", "NVIDIA H100 SXM"],
+            "tflops": {
+                "FP8_TENSOR": 1978,
+                "INT8_TENSOR": 1978,
+                "FP16_TENSOR": 989,
+                "BF16_TENSOR": 989,
+                "FP32": 67,
+            },
+            "hbm_capacity_gb": 80,
+            "hbm_bandwidth_gb": 3350,
+            "inter_node_bandwidth_gb": 50,
+            "intra_node_bandwidth_gb": 450,
+            "vendor": "NVIDIA",
+            "ref": "https://www.nvidia.com/en-us/data-center/h100",
+        },
+        save_to_registry=True,
+    )

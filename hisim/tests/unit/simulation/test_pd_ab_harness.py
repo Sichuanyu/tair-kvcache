@@ -23,6 +23,7 @@ from hisim.simulation.pd_ab_harness import (
     WorkloadRequest,
     run_ab,
     run_workload,
+    run_workload_batched_prefill_estimator_ab,
 )
 from hisim.simulation.pd_backend_a import BackendA
 from hisim.simulation.pd_config import (
@@ -115,6 +116,13 @@ class _AnalyticPredictor:
         return self._DECODE_US_PER_STEP * 1e-6 * max(1, batch_size)
 
 
+class _BatchAwareAnalyticPredictor(_AnalyticPredictor):
+    """Adds a prefill batch API whose cost depends on full token sum."""
+
+    def predict_prefill_batch_seconds(self, input_lengths, past_kv_length=0) -> float:
+        return sum(int(x) for x in input_lengths) * self._PREFILL_US_PER_TOK * 1e-6
+
+
 class _AnalyticAdapterFactory:
     """Picklable factory returning predictors for BackendB workers."""
 
@@ -193,12 +201,20 @@ def test_run_workload_w1_backend_a_durations_match_analytic_predictor():
 # ---------------------------------------------------------------------------
 
 
-def _make_disagg_cfg_decode(mode: str, replicas: int) -> DisaggConfig:
+def _make_disagg_cfg_decode(
+    mode: str,
+    replicas: int,
+    *,
+    prefill_batch_size: int = 1,
+    prefill_batch_timeout_ms: float = 0.0,
+) -> DisaggConfig:
     """Disagg config with `replicas` decode replicas and a chosen queue mode."""
     return DisaggConfig(
         enabled=True,
         backend="single_process",
         decode_queue_mode=mode,
+        prefill_batch_size=prefill_batch_size,
+        prefill_batch_timeout_ms=prefill_batch_timeout_ms,
         prefill=RolePredictorConfig(
             device_name="H20", tp_size=1, replicas=1, max_running_per_replica=256
         ),
@@ -223,11 +239,22 @@ def _decode_heavy_workload(n: int = 16) -> list[WorkloadRequest]:
     ]
 
 
-def _build(mode: str, replicas: int):
+def _build(
+    mode: str,
+    replicas: int,
+    *,
+    prefill_batch_size: int = 1,
+    prefill_batch_timeout_ms: float = 0.0,
+):
     return build_backend_a(
         model=_make_model(),
         base_sched_config=_make_base_sched(),
-        disagg_config=_make_disagg_cfg_decode(mode, replicas),
+        disagg_config=_make_disagg_cfg_decode(
+            mode,
+            replicas,
+            prefill_batch_size=prefill_batch_size,
+            prefill_batch_timeout_ms=prefill_batch_timeout_ms,
+        ),
         predictor_factory=_AnalyticPredictor,
         hw_factory=_stub_hw_factory,
     )
@@ -287,6 +314,93 @@ def test_run_workload_batched_no_contention_is_policy_invariant():
     rb = run_workload_batched(_build("per_replica_queue", 4), wl, backend_label="B")
     for a, b in zip(ra.per_request, rb.per_request):
         assert isclose(a.e2e, b.e2e, abs_tol=1e-9)
+
+
+def test_run_workload_batched_prefill_timeout_strategy_single_replica_baseline():
+    from hisim.simulation.pd_ab_harness import run_workload_batched
+
+    wl = [
+        WorkloadRequest(rid="p0", arrival_time=0.0, input_length=64, output_length=4),
+        WorkloadRequest(rid="p1", arrival_time=5e-4, input_length=64, output_length=4),
+    ]
+
+    baseline = run_workload_batched(
+        _build("single_replica", 1, prefill_batch_size=4, prefill_batch_timeout_ms=1.0),
+        wl,
+        backend_label="baseline",
+        prefill_timeout_strategy=False,
+    )
+    timeout_mode = run_workload_batched(
+        _build("single_replica", 1, prefill_batch_size=4, prefill_batch_timeout_ms=1.0),
+        wl,
+        backend_label="timeout",
+        prefill_timeout_strategy=True,
+    )
+
+    b_by_rid = baseline.by_rid()
+    t_by_rid = timeout_mode.by_rid()
+
+    assert all(r.finished for r in baseline.per_request)
+    assert all(r.finished for r in timeout_mode.per_request)
+    assert b_by_rid["p0"].prefill_start_time == pytest.approx(0.0)
+    # Timeout strategy holds the first request until the prefill timeout tick.
+    assert t_by_rid["p0"].prefill_start_time == pytest.approx(1e-3)
+    # Both requests are batched together when the timeout fires.
+    assert t_by_rid["p1"].prefill_start_time == pytest.approx(1e-3)
+
+
+def test_run_workload_batched_prefill_estimator_ab_exposes_prefill_gap():
+    wl = [
+        WorkloadRequest(rid="p0", arrival_time=0.0, input_length=1000, output_length=4),
+        WorkloadRequest(rid="p1", arrival_time=0.0, input_length=100, output_length=4),
+    ]
+    cfg = _make_disagg_cfg_decode(
+        mode="single_replica",
+        replicas=1,
+        prefill_batch_size=2,
+        prefill_batch_timeout_ms=1.0,
+    )
+
+    legacy, batchaware = run_workload_batched_prefill_estimator_ab(
+        model=_make_model(),
+        base_sched_config=_make_base_sched(),
+        disagg_config=cfg,
+        workload=wl,
+        predictor_factory=_BatchAwareAnalyticPredictor,
+        hw_factory=_stub_hw_factory,
+        prefill_timeout_strategy=True,
+    )
+
+    l0 = legacy.by_rid()["p0"]
+    b0 = batchaware.by_rid()["p0"]
+    assert l0.finished and b0.finished
+    # Batch-aware prefill uses total tokens for the dispatched batch
+    # (1000+100), while legacy uses max(1000).
+    assert b0.ttft > l0.ttft
+
+
+def test_run_workload_batched_prefill_estimator_ab_preserves_decode_work():
+    wl = _decode_heavy_workload(8)
+    cfg = _make_disagg_cfg_decode(
+        mode="single_replica",
+        replicas=2,
+        prefill_batch_size=4,
+        prefill_batch_timeout_ms=0.5,
+    )
+    legacy, batchaware = run_workload_batched_prefill_estimator_ab(
+        model=_make_model(),
+        base_sched_config=_make_base_sched(),
+        disagg_config=cfg,
+        workload=wl,
+        predictor_factory=_BatchAwareAnalyticPredictor,
+        hw_factory=_stub_hw_factory,
+        prefill_timeout_strategy=True,
+    )
+    assert all(r.finished for r in legacy.per_request)
+    assert all(r.finished for r in batchaware.per_request)
+    assert sum(r.decode_step_count for r in legacy.per_request) == sum(
+        r.decode_step_count for r in batchaware.per_request
+    )
 
 
 # ---------------------------------------------------------------------------

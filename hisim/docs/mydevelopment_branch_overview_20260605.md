@@ -15,6 +15,19 @@
 - W1-W6 时序 trace 工具（stub 与 real-hw）
 - B60 下 PD 拓扑鲁棒性 sweep 工具
 
+2026-06-09 之后的增量（本次提交相关）：
+
+- PD prefill mini-batch 参数已接入配置与运行时：
+   - `prefill_batch_size`
+   - `prefill_batch_timeout_ms`
+- BackendA prefill 支持 batch-aware 估时与 legacy fallback 双路径（可切换）。
+- 新增 harness 级 prefill 估时 A/B 对照入口：
+   - `run_workload_batched_prefill_estimator_ab(...)`
+- decode queue policy（`single_replica` / `per_replica_queue`）已打通到
+   config/factory/backendA/hook 路径。
+- 重要语义说明：当前 HiSim 中 replica 是虚拟并行槽位（busy_until 轨道），
+   不是物理 GPU ID 绑定；TP/EP/DP/PP 是 predictor 输入，不是 runtime 真并行执行。
+
 ## 2. 功能全貌
 
 ### 2.1 PD 分离仿真（核心）

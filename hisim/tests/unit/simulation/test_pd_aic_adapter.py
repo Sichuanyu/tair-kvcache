@@ -42,6 +42,49 @@ def test_predict_prefill_builds_single_request_batch():
     assert batch.is_prefill()
 
 
+def test_predict_prefill_batch_builds_multi_request_prefill_batch():
+    base = _RecordingPredictor(return_value=0.006)
+    adapter = AICPredictorAdapter(base)
+
+    out = adapter.predict_prefill_batch_seconds([64, 128, 256])
+
+    assert out == 0.006
+    assert len(base.calls) == 1
+    batch = base.calls[0]
+    assert batch.batch_size == 3
+    assert batch.is_prefill()
+    assert [r.input_length for r in batch.reqs] == [64, 128, 256]
+    assert [r.past_kv_length for r in batch.reqs] == [0, 0, 0]
+
+
+def test_predict_prefill_batch_accepts_per_request_past_kv_list():
+    base = _RecordingPredictor()
+    adapter = AICPredictorAdapter(base)
+
+    adapter.predict_prefill_batch_seconds(
+        [64, 128, 256], past_kv_length=[3, 5, 7]
+    )
+
+    batch = base.calls[0]
+    assert [r.past_kv_length for r in batch.reqs] == [3, 5, 7]
+
+
+def test_predict_prefill_batch_rejects_mismatched_past_kv_list_length():
+    adapter = AICPredictorAdapter(_RecordingPredictor())
+    with pytest.raises(ValueError):
+        adapter.predict_prefill_batch_seconds([64, 128], past_kv_length=[1])
+
+
+def test_predict_prefill_batch_rejects_empty_or_non_positive_lengths():
+    adapter = AICPredictorAdapter(_RecordingPredictor())
+    with pytest.raises(ValueError):
+        adapter.predict_prefill_batch_seconds([])
+    with pytest.raises(ValueError):
+        adapter.predict_prefill_batch_seconds([32, 0])
+    with pytest.raises(ValueError):
+        adapter.predict_prefill_batch_seconds([32, -1])
+
+
 def test_predict_decode_builds_decode_batch_with_uniform_past_kv():
     base = _RecordingPredictor(return_value=0.0008)
     adapter = AICPredictorAdapter(base)

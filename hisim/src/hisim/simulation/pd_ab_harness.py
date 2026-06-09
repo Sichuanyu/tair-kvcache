@@ -27,6 +27,7 @@ from hisim.spec.model import ModelInfo
 from hisim.simulation.pd_backend_protocol import PDBackendProtocol
 from hisim.simulation.pd_config import DisaggConfig
 from hisim.simulation.pd_runtime import (
+    build_backend_a,
     build_pd_backend,
     shutdown_pd_backend,
     start_pd_backend,
@@ -240,6 +241,7 @@ def run_workload_batched(
     workload: Sequence[WorkloadRequest],
     *,
     backend_label: str = "",
+    prefill_timeout_strategy: bool = False,
 ) -> RunResult:
     """Drive ``workload`` through ``backend`` using the **batched decode**
     path, mirroring the SGLang hook's decode loop.
@@ -254,7 +256,10 @@ def run_workload_batched(
     ``per_replica_queue`` splits the batch across replica timelines.
 
     Prefill/KV stages keep the same event-driven walk as
-    :func:`run_workload`. Decode is driven by a single global ``decode_tick``
+    :func:`run_workload`. Optionally, prefill can use timeout-based mini-batch
+    dispatch by setting ``prefill_timeout_strategy=True`` (requires backend
+    methods ``enqueue_prefill`` and ``dispatch_prefill_ready``; BackendA).
+    Decode is driven by a single global ``decode_tick``
     event:
 
     1. ``drain_kv_ready_and_admit_decode`` promotes all KV-ready requests to
@@ -301,7 +306,36 @@ def run_workload_batched(
     decode_running: dict[str, PDRequestState] = {}
     # Time of the next scheduled decode_tick, or None if none pending.
     next_decode_tick: Optional[float] = None
+    next_prefill_tick: Optional[float] = None
     final_clock = 0.0
+
+    prefill_timeout_s = float(getattr(backend, "_prefill_batch_timeout_s", 0.0))
+
+    def _dispatch_prefill(now: float, *, force: bool) -> None:
+        dispatch = getattr(backend, "dispatch_prefill_ready", None)
+        if not callable(dispatch):
+            return
+        launched = dispatch(now, force=force)
+        for batch in launched:
+            for s in batch.reqs:
+                push(batch.end_time, "prefill_done", s.rid)
+
+    def _schedule_prefill_tick(now: float) -> None:
+        nonlocal next_prefill_tick, seq
+        if not prefill_timeout_strategy:
+            return
+        if prefill_timeout_s <= 0.0:
+            return
+        pending_count = getattr(backend, "prefill_pending_count", None)
+        if not callable(pending_count):
+            return
+        if pending_count() <= 0:
+            return
+        candidate = float(now + prefill_timeout_s)
+        if next_prefill_tick is None or candidate < next_prefill_tick:
+            next_prefill_tick = candidate
+            seq += 1
+            heapq.heappush(heap, (candidate, seq, "prefill_tick", ""))
 
     def schedule_tick(t: float) -> None:
         nonlocal next_decode_tick, seq
@@ -317,14 +351,22 @@ def run_workload_batched(
 
         if kind == "arrive":
             state = states[rid]
-            _, end_t = backend.try_admit_prefill(state, now)
-            results[rid].prefill_start_time = state.prefill_start_time
-            push(end_t, "prefill_done", rid)
+            if prefill_timeout_strategy and callable(
+                getattr(backend, "enqueue_prefill", None)
+            ):
+                backend.enqueue_prefill(state, now)
+                _dispatch_prefill(now, force=False)
+                _schedule_prefill_tick(now)
+            else:
+                _, end_t = backend.try_admit_prefill(state, now)
+                results[rid].prefill_start_time = state.prefill_start_time
+                push(end_t, "prefill_done", rid)
 
         elif kind == "prefill_done":
             state = states[rid]
             kv_ready = backend.compute_kv_ready_time(state, now)
             backend.on_prefill_done(state, now, kv_ready)
+            results[rid].prefill_start_time = state.prefill_start_time
             results[rid].prefill_end_time = state.prefill_end_time
             results[rid].kv_ready_time = state.kv_ready_time
             push(kv_ready, "kv_ready", rid)
@@ -364,6 +406,12 @@ def run_workload_batched(
             if decode_running:
                 schedule_tick(end)
 
+        elif kind == "prefill_tick":
+            if next_prefill_tick is not None and abs(now - next_prefill_tick) <= 1e-15:
+                next_prefill_tick = None
+            _dispatch_prefill(now, force=False)
+            _schedule_prefill_tick(now)
+
         else:  # pragma: no cover — defensive
             raise AssertionError(f"unknown event kind: {kind!r}")
 
@@ -372,6 +420,57 @@ def run_workload_batched(
         per_request=[results[w.rid] for w in workload],
         final_clock=final_clock,
     )
+
+
+def run_workload_batched_prefill_estimator_ab(
+    *,
+    model: ModelInfo,
+    base_sched_config: SchedulerConfig,
+    disagg_config: DisaggConfig,
+    workload: Sequence[WorkloadRequest],
+    predictor_factory: Optional[Callable] = None,
+    hw_factory: Optional[Callable] = None,
+    prefill_timeout_strategy: bool = False,
+) -> "tuple[RunResult, RunResult]":
+    """Compare prefill estimator modes under the same workload.
+
+    Returns ``(legacy, batchaware)`` where:
+    - ``legacy`` runs BackendA with max-length prefill fallback forced.
+    - ``batchaware`` runs BackendA with prefill batch-aware API enabled.
+
+    This helper is harness-only (no hook integration) and is intended for
+    strategy/trend analysis during PD prefill estimator upgrades.
+    """
+    backend_legacy = build_backend_a(
+        model=model,
+        base_sched_config=base_sched_config,
+        disagg_config=disagg_config,
+        predictor_factory=predictor_factory,
+        hw_factory=hw_factory,
+        use_batchaware_prefill=False,
+    )
+    legacy = run_workload_batched(
+        backend_legacy,
+        workload,
+        backend_label="prefill_legacy",
+        prefill_timeout_strategy=prefill_timeout_strategy,
+    )
+
+    backend_batchaware = build_backend_a(
+        model=model,
+        base_sched_config=base_sched_config,
+        disagg_config=disagg_config,
+        predictor_factory=predictor_factory,
+        hw_factory=hw_factory,
+        use_batchaware_prefill=True,
+    )
+    batchaware = run_workload_batched(
+        backend_batchaware,
+        workload,
+        backend_label="prefill_batchaware",
+        prefill_timeout_strategy=prefill_timeout_strategy,
+    )
+    return legacy, batchaware
 
 
 # ---------------------------------------------------------------------------

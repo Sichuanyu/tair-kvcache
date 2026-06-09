@@ -22,6 +22,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from hisim.spec import AcceleratorInfo, DataType, ModelInfo
+from hisim.simulation.types import SchedulerConfig
+
 
 DTYPE_MAP = {
     "float16": "FP16",
@@ -324,6 +327,221 @@ def _build_bridge_cmd(
     return cmd
 
 
+def _resolve_model_info(model_path: str) -> ModelInfo:
+    candidates = [model_path]
+    if "/" in model_path:
+        candidates.append(model_path.rsplit("/", 1)[-1])
+
+    for name in candidates:
+        model = ModelInfo.find_by_model_name(name)
+        if model is not None:
+            return model
+
+    for name in candidates:
+        model = ModelInfo.find_by_prefix(name)
+        if model is not None:
+            return model
+
+    # Fallback to HF config for models not pre-registered in ModelInfo.
+    try:
+        from transformers import AutoConfig
+
+        hf_cfg = AutoConfig.from_pretrained(model_path).to_dict()
+        hf_cfg.setdefault("name", model_path)
+        model = ModelInfo.from_config(hf_cfg)
+        if model is not None:
+            return model
+    except Exception:
+        pass
+
+    raise ValueError(
+        f"Unknown model {model_path!r} for AIC precheck. "
+        "Use a registered model name."
+    )
+
+
+def _resolve_hw(name: str):
+    import copy
+
+    hw = AcceleratorInfo.find_by_hw_name(name)
+    if hw is not None:
+        return hw
+    fallback = AcceleratorInfo.find_by_hw_name("h20_sxm")
+    if fallback is None:
+        all_hws = AcceleratorInfo.list_all_hws()
+        if all_hws:
+            fallback = next(iter(all_hws.values()))
+    if fallback is None:
+        all_hws = sorted(AcceleratorInfo.list_all_hws().keys())
+        raise ValueError(f"Unknown accelerator {name!r}. Available: {all_hws}")
+    hw = copy.deepcopy(fallback)
+    hw.name = name
+    return hw
+
+
+def _to_dtype(value: Any, fallback: DataType) -> DataType:
+    if value is None:
+        return fallback
+    return DataType(str(value).upper())
+
+
+def _build_sched_from_dict(
+    model: ModelInfo,
+    sched_dict: dict[str, Any],
+    *,
+    tp_size: int,
+    ep_size: int,
+    dp_size: int,
+    pp_size: int,
+) -> SchedulerConfig:
+    dtype = _to_dtype(sched_dict.get("data_type"), DataType.from_torch_dtype(model.torch_dtype))
+    kv_dtype = _to_dtype(sched_dict.get("kv_cache_data_type"), dtype)
+    moe_tp = sched_dict.get("moe_tp_size")
+    return SchedulerConfig(
+        model=model,
+        max_prefill_tokens=_to_int(sched_dict.get("max_prefill_tokens"), 16384),
+        chunked_prefill_size=sched_dict.get("chunked_prefill_size"),
+        data_type=dtype,
+        kv_cache_data_type=kv_dtype,
+        mem_fraction_static=sched_dict.get("mem_fraction_static"),
+        tp_size=tp_size,
+        ep_size=ep_size,
+        dp_size=dp_size,
+        pp_size=pp_size,
+        moe_tp_size=None if moe_tp is None else _to_int(moe_tp, tp_size),
+        page_size=sched_dict.get("page_size"),
+        backend_name="sglang",
+        backend_version=sched_dict.get("backend_version"),
+    )
+
+
+def _probe_predictor_sessions(
+    predictor: Any,
+    *,
+    input_len: int,
+) -> None:
+    # Probe common online batch sizes to surface missing perf-db rows before
+    # server startup. This avoids long runs failing mid-benchmark.
+    from aiconfigurator.sdk.config import RuntimeConfig
+
+    isl = max(1, int(input_len))
+    for bs in (1, 2, 4):
+        predictor._session.run_static(
+            RuntimeConfig(batch_size=bs, isl=isl, prefix=0, osl=1),
+            mode="static_ctx",
+        )
+        predictor._session.run_static(
+            RuntimeConfig(batch_size=bs, isl=isl, osl=2),
+            mode="static_gen",
+        )
+
+
+def _run_aic_precheck(
+    *,
+    sim_config_path: Path,
+    model_path: str,
+    random_input_len: int,
+) -> tuple[bool, str]:
+    try:
+        from hisim.time_predictor import AIConfiguratorTimePredictor
+        from hisim.simulation.sim_args import _disagg_from_dict
+        from hisim.simulation.pd_factory import build_disagg
+
+        with sim_config_path.open("r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        model = _resolve_model_info(model_path)
+        predictor_cfg = cfg.get("predictor", {})
+        scheduler_cfg = cfg.get("scheduler", {})
+        base_sched = _build_sched_from_dict(
+            model,
+            scheduler_cfg,
+            tp_size=_to_int(scheduler_cfg.get("tp_size"), 1),
+            ep_size=_to_int(scheduler_cfg.get("ep_size"), 1),
+            dp_size=_to_int(scheduler_cfg.get("dp_size"), 1),
+            pp_size=_to_int(scheduler_cfg.get("pp_size"), 1),
+        )
+
+        main_hw = _resolve_hw(str(predictor_cfg.get("device_name", "h100_sxm")))
+        main_predictor = AIConfiguratorTimePredictor(
+            model,
+            hw=main_hw,
+            config=base_sched,
+            database_path=predictor_cfg.get("database_path"),
+            database_mode=predictor_cfg.get("database_mode", "SILICON"),
+            prefill_scale_factor=float(predictor_cfg.get("prefill_scale_factor", 1.0)),
+            decode_scale_factor=float(predictor_cfg.get("decode_scale_factor", 1.0)),
+            xgb_model_path=predictor_cfg.get("xgb_model_path"),
+        )
+        _probe_predictor_sessions(main_predictor, input_len=random_input_len)
+
+        disagg_cfg = _disagg_from_dict(cfg.get("disagg", {}))
+        if disagg_cfg.enabled:
+            bundle = build_disagg(
+                model=model,
+                base_sched_config=base_sched,
+                disagg_config=disagg_cfg,
+            )
+            _probe_predictor_sessions(bundle.prefill, input_len=random_input_len)
+            _probe_predictor_sessions(bundle.decode, input_len=random_input_len)
+
+        return True, ""
+    except Exception as exc:
+        return False, f"AIC precheck failed: {exc}"
+
+
+def _extract_error_value(error: str, key: str) -> str:
+    marker = f"{key}="
+    idx = error.find(marker)
+    if idx < 0:
+        return ""
+    start = idx + len(marker)
+    end = len(error)
+    for sep in (",", ")", "\n"):
+        sep_idx = error.find(sep, start)
+        if sep_idx >= 0:
+            end = min(end, sep_idx)
+    return error[start:end].strip().strip("'\"")
+
+
+def _summarize_error(error: str) -> tuple[str, str]:
+    if not error:
+        return "", ""
+
+    lower = error.lower()
+    if "failed to query moe data" in lower or "perfdatanotavailableerror" in lower:
+        moe_tp = _extract_error_value(error, "moe_tp_size")
+        moe_ep = _extract_error_value(error, "moe_ep_size")
+        num_tokens = _extract_error_value(error, "num_tokens")
+        parts = []
+        if num_tokens:
+            parts.append(f"num_tokens={num_tokens}")
+        if moe_tp:
+            parts.append(f"moe_tp={moe_tp}")
+        if moe_ep:
+            parts.append(f"moe_ep={moe_ep}")
+        detail = ",".join(parts)
+        if detail:
+            return "missing_moe_perf_data", f"missing_moe_perf_data({detail})"
+        return "missing_moe_perf_data", "missing_moe_perf_data"
+
+    if "parallelism width mismatch" in lower:
+        return "parallelism_width_mismatch", "parallelism_width_mismatch"
+    if "unknown model" in lower:
+        return "unknown_model", "unknown_model"
+    if "server not ready" in lower:
+        return "server_not_ready", "server_not_ready"
+    if "bench_serving exited" in lower:
+        return "bench_failed", "bench_failed"
+    if "response payload is not completed" in lower or "transferencodingerror" in lower:
+        return "incomplete_stream_payload", "incomplete_stream_payload"
+
+    first_line = error.strip().splitlines()[0]
+    if len(first_line) > 160:
+        first_line = first_line[:157] + "..."
+    return "unknown_error", first_line
+
+
 def _parse_args() -> argparse.Namespace:
     hisim_root = Path(__file__).resolve().parents[1]
     projects_root = Path(__file__).resolve().parents[3]
@@ -367,11 +585,16 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--backend-version", default=None)
     parser.add_argument("--disagg-role", choices=["decode", "prefill"], default="decode")
 
-    # Phase 3c: optional disagg JSON emission propagated to the bridge.
+    # Optional disagg JSON emission propagated to the bridge.
+    # NOTE: disagg-shaped CSV rows now auto-enable disagg emission by default;
+    # this flag can still force emission when needed in other flows.
     parser.add_argument(
         "--emit-disagg",
         action="store_true",
-        help="Ask the bridge to emit a DisaggConfig block in each sim config.",
+        help=(
+            "Ask the bridge to emit a DisaggConfig block in each sim config. "
+            "Disagg-shaped rows auto-emit by default."
+        ),
     )
     parser.add_argument(
         "--kv-transfer-bw-gbps",
@@ -464,6 +687,11 @@ def _parse_args() -> argparse.Namespace:
 
     parser.add_argument("--dry-run", action="store_true", help="Generate commands/configs only")
     parser.add_argument(
+        "--skip-aic-precheck",
+        action="store_true",
+        help="Skip fail-fast AIC perf-db precheck before starting server.",
+    )
+    parser.add_argument(
         "--no-plot",
         action="store_true",
         help="Skip rendering the HTML sweep report after summary.csv is written.",
@@ -530,12 +758,16 @@ def main() -> int:
                 "For agg-only rows, pass --synth-disagg-from-agg."
             )
 
+        base_run_mode = "disagg" if row_is_disagg else "agg"
+        base_variant = "disagg" if row_is_disagg else "agg"
+
         run_plans.append(
             {
                 "row_idx": row_idx,
-                "variant": "agg",
-                "run_mode": "agg",
-                "emit_disagg": bool(args.emit_disagg and row_is_disagg),
+                "variant": base_variant,
+                "run_mode": base_run_mode,
+                # For disagg rows, emit full prefill/decode block by default.
+                "emit_disagg": bool(row_is_disagg or args.emit_disagg),
             }
         )
 
@@ -555,6 +787,7 @@ def main() -> int:
     for run_rank, plan in enumerate(run_plans, start=1):
         row_idx = int(plan["row_idx"])
         variant = str(plan["variant"])
+        run_port = int(args.port) + run_rank - 1
         run_dir_name = f"top{run_rank:02d}_row{row_idx}"
         if variant != "agg":
             run_dir_name += f"_{variant}"
@@ -602,6 +835,10 @@ def main() -> int:
             args.python_bin,
             "-m",
             "hisim.simulation.sglang.launch_server",
+            "--host",
+            args.host,
+            "--port",
+            str(run_port),
             "--model-path",
             args.model_path,
             "--sim-config-path",
@@ -616,6 +853,8 @@ def main() -> int:
             "hisim.simulation.bench_serving",
             "--host",
             args.host,
+            "--port",
+            str(run_port),
             "--warmup-requests",
             "0",
             "--bench-mode",
@@ -653,6 +892,8 @@ def main() -> int:
                         else ""
                     ),
                     "status": "dry_run",
+                    "error_code": "",
+                    "error_short": "",
                     "sim_config": str(sim_config_path),
                     "result_file": str(result_path),
                     "server_cmd": " ".join(server_cmd),
@@ -660,6 +901,46 @@ def main() -> int:
                 }
             )
             continue
+
+        if not args.skip_aic_precheck:
+            ok, precheck_error = _run_aic_precheck(
+                sim_config_path=sim_config_path,
+                model_path=args.model_path,
+                random_input_len=args.random_input_len,
+            )
+            if not ok:
+                row = rows[row_idx]
+                precheck_code, precheck_short = _summarize_error(precheck_error)
+                summary_rows.append(
+                    {
+                        "row_index": row_idx,
+                        "run_rank": run_rank,
+                        "run_mode": plan.get("run_mode"),
+                        "variant": variant,
+                        "synthetic_profile": (
+                            f"p{plan['prefill_replicas']}:d{plan['decode_replicas']}"
+                            if plan.get("run_mode") == "disagg_synth"
+                            else ""
+                        ),
+                        "status": "precheck_failed",
+                        "error": precheck_error,
+                        "error_code": precheck_code,
+                        "error_short": precheck_short,
+                        "elapsed_s": 0.0,
+                        "cache_scenario": args.cache_scenario,
+                        "request_rate": args.request_rate,
+                        "num_prompts": args.num_prompts,
+                        "aic_tp": _pick_row_value(row, "tp", f"({args.disagg_role[0]})tp"),
+                        "aic_dp": _pick_row_value(row, "dp", f"({args.disagg_role[0]})dp"),
+                        "aic_ep": _pick_row_value(row, "moe_ep", f"({args.disagg_role[0]})moe_ep"),
+                        "aic_system": _pick_row_value(row, "system", f"({args.disagg_role[0]})system"),
+                        "sim_config": str(sim_config_path),
+                        "server_log": str(server_log),
+                        "bench_log": str(bench_log),
+                        "result_file": str(result_path),
+                    }
+                )
+                continue
 
         server_proc: subprocess.Popen[Any] | None = None
         bench_rc = -1
@@ -678,10 +959,10 @@ def main() -> int:
                     cwd=str(hisim_root),
                 )
 
-            ready = _wait_for_port(args.host, args.port, args.server_ready_timeout, server_proc)
+            ready = _wait_for_port(args.host, run_port, args.server_ready_timeout, server_proc)
             if not ready:
                 status = "server_not_ready"
-                error = f"Server not ready on {args.host}:{args.port}"
+                error = f"Server not ready on {args.host}:{run_port}"
             else:
                 with bench_log.open("w", encoding="utf-8") as blog:
                     bench_rc = subprocess.run(
@@ -713,6 +994,7 @@ def main() -> int:
             _stop_process(server_proc)
 
         elapsed_s = time.time() - started_at
+        error_code, error_short = _summarize_error(error)
         row = rows[row_idx]
         summary_rows.append(
             {
@@ -727,6 +1009,8 @@ def main() -> int:
                 ),
                 "status": status,
                 "error": error,
+                "error_code": error_code,
+                "error_short": error_short,
                 "elapsed_s": round(elapsed_s, 3),
                 "cache_scenario": args.cache_scenario,
                 "request_rate": args.request_rate,

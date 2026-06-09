@@ -168,6 +168,18 @@ class SimulationArgs:
             default=None,
             choices=["single_replica", "per_replica_queue"],
         )
+        parser.add_argument(
+            f"--{prefix}disagg-prefill-batch-size",
+            dest="sim_disagg_prefill_batch_size",
+            type=int,
+            default=None,
+        )
+        parser.add_argument(
+            f"--{prefix}disagg-prefill-batch-timeout-ms",
+            dest="sim_disagg_prefill_batch_timeout_ms",
+            type=float,
+            default=None,
+        )
         for role in ("prefill", "decode"):
             parser.add_argument(
                 f"--{prefix}disagg-{role}-device-name",
@@ -368,6 +380,8 @@ def _disagg_from_dict(d: dict) -> DisaggConfig:
         enabled=True,
         backend=d.get("backend", "single_process"),
         decode_queue_mode=d.get("decode_queue_mode", "single_replica"),
+        prefill_batch_size=int(d.get("prefill_batch_size", 1)),
+        prefill_batch_timeout_ms=float(d.get("prefill_batch_timeout_ms", 0.0)),
         prefill=prefill,
         decode=decode,
         kv_transfer=transfer,
@@ -415,6 +429,10 @@ def _disagg_from_cli(ns: argparse.Namespace) -> DisaggConfig:
         backend=backend,
         decode_queue_mode=getattr(ns, "sim_disagg_decode_queue_mode", None)
         or "single_replica",
+        prefill_batch_size=getattr(ns, "sim_disagg_prefill_batch_size", None) or 1,
+        prefill_batch_timeout_ms=(
+            getattr(ns, "sim_disagg_prefill_batch_timeout_ms", None) or 0.0
+        ),
         prefill=prefill,
         decode=decode,
         kv_transfer=transfer,

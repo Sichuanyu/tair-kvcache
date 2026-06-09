@@ -25,6 +25,8 @@ def test_disagg_defaults_disabled_when_no_flags_or_json():
     assert args.disagg.prefill is None
     assert args.disagg.decode is None
     assert args.disagg.kv_transfer is None
+    assert args.disagg.prefill_batch_size == 1
+    assert args.disagg.prefill_batch_timeout_ms == 0.0
 
 
 def test_disagg_cli_full_round_trip():
@@ -33,6 +35,8 @@ def test_disagg_cli_full_round_trip():
         [
             "--sim-disagg-enable",
             "--sim-disagg-backend", "single_process",
+            "--sim-disagg-prefill-batch-size", "2",
+            "--sim-disagg-prefill-batch-timeout-ms", "1.5",
             "--sim-disagg-prefill-device-name", "h100_sxm",
             "--sim-disagg-prefill-tp", "4",
             "--sim-disagg-prefill-ep", "1",
@@ -55,6 +59,8 @@ def test_disagg_cli_full_round_trip():
 
     assert args.disagg.enabled is True
     assert args.disagg.backend == "single_process"
+    assert args.disagg.prefill_batch_size == 2
+    assert args.disagg.prefill_batch_timeout_ms == 1.5
 
     assert isinstance(args.disagg.prefill, RolePredictorConfig)
     assert args.disagg.prefill.device_name == "h100_sxm"
@@ -105,6 +111,8 @@ def test_disagg_json_round_trip(tmp_path):
         "disagg": {
             "enabled": True,
             "backend": "single_process",
+            "prefill_batch_size": 2,
+            "prefill_batch_timeout_ms": 2.5,
             "prefill": {
                 "device_name": "h100_sxm",
                 "tp_size": 4,
@@ -130,6 +138,8 @@ def test_disagg_json_round_trip(tmp_path):
     args = SimulationArgs.from_json(str(p))
     assert args.disagg.enabled is True
     assert args.disagg.backend == "single_process"
+    assert args.disagg.prefill_batch_size == 2
+    assert args.disagg.prefill_batch_timeout_ms == 2.5
     assert args.disagg.prefill.device_name == "h100_sxm"
     assert args.disagg.prefill.tp_size == 4
     assert args.disagg.prefill.replicas == 2

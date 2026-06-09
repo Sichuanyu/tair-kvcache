@@ -73,6 +73,8 @@ class DisaggConfig:
     enabled: bool = False
     backend: DisaggBackend = "single_process"
     decode_queue_mode: DecodeQueueMode = "single_replica"
+    prefill_batch_size: int = 1
+    prefill_batch_timeout_ms: float = 0.0
     prefill: Optional[RolePredictorConfig] = None
     decode: Optional[RolePredictorConfig] = None
     kv_transfer: Optional[BandwidthTransferConfig] = None
@@ -86,6 +88,15 @@ class DisaggConfig:
             raise ValueError(
                 "decode_queue_mode must be one of "
                 f"{_ALLOWED_DECODE_QUEUE_MODES}, got {self.decode_queue_mode!r}"
+            )
+        if self.prefill_batch_size <= 0:
+            raise ValueError(
+                f"prefill_batch_size must be > 0, got {self.prefill_batch_size}"
+            )
+        if self.prefill_batch_timeout_ms < 0:
+            raise ValueError(
+                "prefill_batch_timeout_ms must be >= 0, "
+                f"got {self.prefill_batch_timeout_ms}"
             )
         if self.enabled:
             if self.prefill is None:

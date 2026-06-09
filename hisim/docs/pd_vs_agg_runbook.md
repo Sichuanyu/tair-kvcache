@@ -6,6 +6,16 @@ HiSim BackendA (`single_process`) as the simulator. Validated on 8×H100. The sa
 flow generalizes to other GPUs by swapping `--predictor-device-name`, the AIC
 `--system`, and the framework `--backend`/`--backend-version`.
 
+Latest PD updates (2026-06-09) relevant to this runbook:
+- Disagg config supports prefill mini-batch controls:
+  - `prefill_batch_size`
+  - `prefill_batch_timeout_ms`
+- `decode_queue_mode` is fully wired (`single_replica` / `per_replica_queue`).
+- Harness includes prefill-estimator A/B helper:
+  - `run_workload_batched_prefill_estimator_ab(...)`
+  - compares legacy max-length prefill estimate vs batch-aware estimate under
+    the same workload/config.
+
 ---
 
 ## 0. Environment (mandatory exports)
@@ -120,6 +130,13 @@ form) ready for step 5.
 - `--kv-transfer-bw-gbps` defaults are NVLink-class. For PCIe-only fabrics (e.g.
   B60) override to ~256 (PCIe 5.0 x8 ≈ 32 GB/s).
 - `--database-mode HYBRID` is mandatory whenever any kernel shape misses the DB.
+- If you want timeout-based prefill accumulation behavior in backend-side
+  experiments, set both disagg prefill knobs explicitly in generated
+  `sim_config.json`:
+  - `disagg.prefill_batch_size` > 1
+  - `disagg.prefill_batch_timeout_ms` > 0
+  The production hook path still defaults to force-dispatch semantics unless
+  your driver chooses timeout scheduling.
 
 ---
 
@@ -184,6 +201,21 @@ Caveat: the predictor coefficients inside `pd_vs_agg_compare.py` are H100-tuned.
 For a non-H100 system, either (a) re-derive analytic coefficients from
 `aiconfigurator/systems/<SYSTEM>.yaml` (mem_bw, *_tc_flops) or (b) wire
 `AICPredictorAdapter` against the target perf-DB.
+
+### Optional: prefill estimator A/B trend check (harness-only)
+
+For prefill estimator studies (legacy vs batch-aware) without changing hook
+code paths, use:
+
+- `hisim.simulation.pd_ab_harness.run_workload_batched_prefill_estimator_ab`
+
+Notes:
+- This helper runs the same workload twice:
+  - legacy mode (`use_batchaware_prefill=False`)
+  - batch-aware mode (`use_batchaware_prefill=True`)
+- Decode remains batched in both runs; only prefill estimator behavior differs.
+- This is intended for strategy/trend analysis and does not replace full
+  end-to-end sweep validation.
 
 ---
 

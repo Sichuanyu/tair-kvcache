@@ -8,6 +8,7 @@ aic_to_hisim_bridge invocation when requested.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import pytest
@@ -242,3 +243,44 @@ def test_sweep_parser_accepts_disagg_flags():
     assert ns.kv_transfer_bw_gbps == pytest.approx(100.0)
     assert ns.disagg_backend == "single_process"
     assert ns.disagg_decode_queue_mode == "per_replica_queue"
+
+
+def test_run_aic_precheck_fails_fast_on_unknown_model(tmp_path: Path):
+    sim_cfg = {
+        "predictor": {
+            "name": "aiconfigurator",
+            "device_name": "h100_sxm",
+            "database_path": "/tmp/perf_db",
+            "database_mode": "HYBRID",
+        },
+        "scheduler": {
+            "tp_size": 1,
+            "ep_size": 1,
+            "dp_size": 1,
+            "pp_size": 1,
+            "data_type": "FP8",
+            "kv_cache_data_type": "FP8",
+        },
+    }
+    sim_cfg_path = tmp_path / "sim_config.json"
+    sim_cfg_path.write_text(json.dumps(sim_cfg), encoding="utf-8")
+
+    ok, err = SWEEP._run_aic_precheck(
+        sim_config_path=sim_cfg_path,
+        model_path="__unknown_model__",
+        random_input_len=16,
+    )
+    assert ok is False
+    assert "Unknown model" in err
+
+
+def test_summarize_error_missing_moe_perf_data_extracts_key_fields():
+    msg = (
+        "AIC precheck failed: Failed to query moe data for num_tokens=512, "
+        "hidden_size=2048, inter_size=768, topk=8, num_experts=128, "
+        "moe_tp_size=2, moe_ep_size=1, quant_mode=<MoEQuantMode.fp8>, "
+        "workload_distribution='power_law_1.2'."
+    )
+    code, short = SWEEP._summarize_error(msg)
+    assert code == "missing_moe_perf_data"
+    assert short == "missing_moe_perf_data(num_tokens=512,moe_tp=2,moe_ep=1)"

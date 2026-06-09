@@ -41,6 +41,7 @@ def build_backend_a(
     disagg_config: DisaggConfig,
     predictor_factory: Optional[PredictorFactory] = None,
     hw_factory: Optional[HWFactory] = None,
+    use_batchaware_prefill: bool = True,
 ) -> BackendA:
     """Build a BackendA from the given configs.
 
@@ -53,7 +54,7 @@ def build_backend_a(
         predictor_factory=predictor_factory or _default_predictor_factory,
         hw_factory=hw_factory,
     )
-    return BackendA(bundle)
+    return BackendA(bundle, use_batchaware_prefill=use_batchaware_prefill)
 
 
 # ---------------------------------------------------------------------------
@@ -248,14 +249,36 @@ def admit_prefill_batch_latency(
     backend: PDBackendProtocol,
     states: Sequence[PDRequestState],
     now: float,
+    *,
+    force_dispatch: bool = True,
 ) -> float:
     """Admit every request in `states` onto the backend's prefill pool.
 
     Returns the predicted batch latency = (max prefill end time) - now.
     Returns 0.0 for an empty batch.
+
+    If the backend exposes the mini-batch prefill API
+    (`enqueue_prefill` + `dispatch_prefill_ready`), this helper uses it;
+    otherwise it falls back to one-by-one `try_admit_prefill`.
+
+    `force_dispatch=True` preserves the historical hook behavior (no pending
+    prefill left behind in this tick). Use `force_dispatch=False` in
+    event-driven experiments that model timeout-based mini-batch accumulation.
     """
     if not states:
         return 0.0
+
+    enqueue = getattr(backend, "enqueue_prefill", None)
+    dispatch = getattr(backend, "dispatch_prefill_ready", None)
+    if callable(enqueue) and callable(dispatch):
+        for s in states:
+            enqueue(s, now)
+        batches = dispatch(now, force=force_dispatch)
+        if not batches:
+            return 0.0
+        max_end = max(b.end_time for b in batches)
+        return max_end - now
+
     max_end = now
     for s in states:
         _, end_t = backend.try_admit_prefill(s, now)

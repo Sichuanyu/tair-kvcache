@@ -37,6 +37,8 @@ class DisaggPredictors:
     prefill_replicas: int = 1
     decode_replicas: int = 1
     decode_queue_mode: str = "single_replica"
+    prefill_batch_size: int = 1
+    prefill_batch_timeout_s: float = 0.0
 
 
 def _as_dtype(value) -> Optional[DataType]:
@@ -205,4 +207,6 @@ def build_disagg(
         prefill_replicas=disagg_config.prefill.replicas,
         decode_replicas=disagg_config.decode.replicas,
         decode_queue_mode=disagg_config.decode_queue_mode,
+        prefill_batch_size=disagg_config.prefill_batch_size,
+        prefill_batch_timeout_s=disagg_config.prefill_batch_timeout_ms / 1000.0,
     )
