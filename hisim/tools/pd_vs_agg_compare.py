@@ -26,11 +26,11 @@ Configuration is loaded from a JSONL file with structure:
 
 Usage:
   # Generate sample config
-  python hisim/tools/pd_vs_agg_compare.py --generate-sample config.jsonl
+    /home/cjia/projects/tair-kvcache/venv/bin/python hisim/tools/pd_vs_agg_compare.py --generate-sample config.jsonl
 
   # Run comparison
   PYTHONPATH=hisim/src:../aiconfigurator/src \\
-    python hisim/tools/pd_vs_agg_compare.py config.jsonl
+        /home/cjia/projects/tair-kvcache/venv/bin/python hisim/tools/pd_vs_agg_compare.py config.jsonl
 
 Examples:
   # H100 baseline: AGG TP=8 vs PD TP=4+4
@@ -134,6 +134,7 @@ class PdConfig:
     decode: ParallelismConfig | None = None
     bw_gbps: float = 100.0
     latency_us: float = 10.0
+    decode_queue_mode: str = "single_replica"
 
 
 @dataclass
@@ -205,6 +206,7 @@ class ComparisonConfig:
             decode=decode,
             bw_gbps=pd_data.get("bw_gbps", 100.0),
             latency_us=pd_data.get("latency_us", 10.0),
+            decode_queue_mode=pd_data.get("decode_queue_mode", "single_replica"),
         )
 
         aic_data = data.get("aic_precheck", {})
@@ -266,6 +268,7 @@ class ComparisonConfig:
                 } if self.pd.decode else {},
                 "bw_gbps": self.pd.bw_gbps,
                 "latency_us": self.pd.latency_us,
+                "decode_queue_mode": self.pd.decode_queue_mode,
             },
             "aic_precheck": {
                 "enabled": self.aic_precheck.enabled,
@@ -391,6 +394,16 @@ def create_invalid_configs_for_testing() -> dict[str, dict]:
             "aic_precheck": {
                 "enabled": True,
                 "database_mode": "SILICON"
+            },
+            "backend_version": "0.5.10"
+        },
+        "invalid_decode_queue_mode": {
+            "workload": {"requests": 8, "burst": True, "model": "llama7b"},
+            "agg": {"device": "h100_sxm", "gpu_count": 8, "tp": 8},
+            "pd": {
+                "prefill": {"device": "h100_sxm", "gpu_count": 4, "tp": 4},
+                "decode": {"device": "h100_sxm", "gpu_count": 4, "tp": 4},
+                "decode_queue_mode": "round_robin",
             },
             "backend_version": "0.5.10"
         },
@@ -571,6 +584,13 @@ class ConfigValidator:
         
         if pd.latency_us > 100000:
             errors.append(f"pd.latency_us seems unreasonably high: {pd.latency_us} us")
+
+        allowed_decode_queue_modes = {"single_replica", "per_replica_queue"}
+        if pd.decode_queue_mode not in allowed_decode_queue_modes:
+            errors.append(
+                "pd.decode_queue_mode must be one of "
+                f"{sorted(allowed_decode_queue_modes)}, got {pd.decode_queue_mode!r}"
+            )
         
         return errors
     
@@ -650,6 +670,7 @@ MODELS = {
         num_key_value_heads=8,
         head_dim=128,
         num_full_attention=32,
+        model_type="llama",
         name="llama-7b-ish",
     ),
     "llama13b": ModelInfo(
@@ -660,6 +681,7 @@ MODELS = {
         num_key_value_heads=10,
         head_dim=128,
         num_full_attention=40,
+        model_type="llama",
         name="llama-13b-ish",
     ),
     "llama70b": ModelInfo(
@@ -670,6 +692,7 @@ MODELS = {
         num_key_value_heads=8,
         head_dim=128,
         num_full_attention=80,
+        model_type="llama",
         name="llama-70b-ish",
     ),
     "qwen8b": ModelInfo(
@@ -680,6 +703,7 @@ MODELS = {
         num_key_value_heads=8,
         head_dim=128,
         num_full_attention=36,
+        model_type="qwen3",
         name="qwen3-8b-ish",
     ),
 }
@@ -775,6 +799,7 @@ def run_pd(reqs: list[PDRequestState], model: ModelInfo,
            decode_dp: int = 1,
            decode_pp: int = 1, decode_ep: int = 1,
            bw_gbps: float = 100.0, latency_us: float = 10.0,
+           decode_queue_mode: str = "single_replica",
            data_type: DataType = DataType.FP16,
            backend_version: str = "0.5.10") -> tuple[list[PDRequestState], float, dict, dict]:
     """Run disaggregated prefill+decode scheduler with configurable parallelism per role."""
@@ -789,6 +814,7 @@ def run_pd(reqs: list[PDRequestState], model: ModelInfo,
     
     cfg = DisaggConfig(
         enabled=True, backend="single_process",
+        decode_queue_mode=decode_queue_mode,
         prefill=RolePredictorConfig(
             device_name=prefill_device, tp_size=prefill_tp, dp_size=prefill_dp,
             pp_size=prefill_pp, ep_size=prefill_ep,
@@ -1014,10 +1040,10 @@ def main():
     if not args.config:
         ap.print_help()
         print("\nTo generate valid sample configs:")
-        print("  python pd_vs_agg_compare.py --generate-sample h100_baseline")
-        print("  python pd_vs_agg_compare.py --generate-sample all")
+        print("  /home/cjia/projects/tair-kvcache/venv/bin/python pd_vs_agg_compare.py --generate-sample h100_baseline")
+        print("  /home/cjia/projects/tair-kvcache/venv/bin/python pd_vs_agg_compare.py --generate-sample all")
         print("\nTo generate invalid test configs (for validation testing):")
-        print("  python pd_vs_agg_compare.py --generate-sample invalid-all")
+        print("  /home/cjia/projects/tair-kvcache/venv/bin/python pd_vs_agg_compare.py --generate-sample invalid-all")
         return
     
     # Load configuration from JSONL
@@ -1085,7 +1111,8 @@ def main():
         cfg.pd.decode.device, cfg.pd.decode.tp,
         cfg.pd.prefill.dp, cfg.pd.prefill.pp, cfg.pd.prefill.ep,
         cfg.pd.decode.dp, cfg.pd.decode.pp, cfg.pd.decode.ep,
-        cfg.pd.bw_gbps, cfg.pd.latency_us, dtype, cfg.backend_version
+        cfg.pd.bw_gbps, cfg.pd.latency_us, cfg.pd.decode_queue_mode,
+        dtype, cfg.backend_version
     )
     rep_b = report_pd(
         rs_b, mk_b, total_out, ttft_b, e2e_b,

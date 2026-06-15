@@ -24,7 +24,7 @@ The intent is so you can SEE:
 
 Usage:
   PYTHONPATH=hisim/src:../aiconfigurator/src \\
-    python hisim/tools/pd_demo.py --requests 6 --bw-gbps 100 --latency-us 10
+        /home/cjia/projects/tair-kvcache/venv/bin/python hisim/tools/pd_demo.py --requests 6 --bw-gbps 100 --latency-us 10
 """
 
 from __future__ import annotations

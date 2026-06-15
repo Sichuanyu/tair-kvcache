@@ -299,6 +299,54 @@ def test_heterogeneous_configs():
     return failed == 0
 
 
+def test_decode_queue_mode_validation():
+    print("=" * 70)
+    print("TEST 7: decode_queue_mode validation")
+    print("=" * 70)
+
+    test_cases = [
+        ("single_replica", True),
+        ("per_replica_queue", True),
+        ("invalid_mode", False),
+    ]
+
+    passed = 0
+    failed = 0
+
+    for decode_queue_mode, should_pass in test_cases:
+        config_dict = {
+            "workload": {"requests": 32, "burst": True, "model": "llama7b"},
+            "agg": {"device": "h100_sxm", "gpu_count": 8, "tp": 8},
+            "pd": {
+                "prefill": {"device": "h100_sxm", "gpu_count": 8, "tp": 4},
+                "decode": {"device": "h100_sxm", "gpu_count": 8, "tp": 4},
+                "decode_queue_mode": decode_queue_mode,
+            },
+        }
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as f:
+            json.dump(config_dict, f)
+            temp_path = f.name
+
+        try:
+            _ = ComparisonConfig.from_jsonl(temp_path)
+            ok = should_pass
+        except ConfigValidationError:
+            ok = not should_pass
+        finally:
+            Path(temp_path).unlink()
+
+        if ok:
+            print(f"  PASS decode_queue_mode={decode_queue_mode}")
+            passed += 1
+        else:
+            print(f"  FAIL decode_queue_mode={decode_queue_mode}")
+            failed += 1
+
+    print(f"\nResult: {passed} passed, {failed} failed\n")
+    return failed == 0
+
+
 def main():
     print("\n" + "=" * 70)
     print("PD VS AGG CONFIG TEST SUITE")
@@ -311,6 +359,7 @@ def main():
         ("Model Validation", test_model_validation()),
         ("Topology Constraints", test_topology_constraints()),
         ("Heterogeneous Configs", test_heterogeneous_configs()),
+        ("Decode Queue Mode", test_decode_queue_mode_validation()),
     ]
 
     print("=" * 70)

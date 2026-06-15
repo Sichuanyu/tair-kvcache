@@ -1,7 +1,7 @@
 """CLI: render a HiSim sweep summary CSV to a self-contained HTML report.
 
 Usage:
-    python -m hisim.tools.sweep_plot --summary-csv path/to/summary.csv \
+    /home/cjia/projects/tair-kvcache/venv/bin/python -m hisim.tools.sweep_plot --summary-csv path/to/summary.csv \\
         --output report.html [--title "..."]
 
 This tool is intentionally thin — all logic lives in the
